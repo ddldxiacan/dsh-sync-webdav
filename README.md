@@ -7,7 +7,7 @@
 
 > 适用于 [DeepSeek Harness](https://github.com/deepseek-ai) 的双半区插件（Host + Client），零 npm 依赖。
 >
-> 版本 **0.5.0**。要求 DSH **>= 0.2.1-rc.2**（端点栅栏用到 `connection.requestRejection`，profile 判定用到 `ctx.profileContext`）；已在 **0.2.1-rc.2 / Web 版**实测。
+> 版本 **0.5.5**。要求 DSH **>= 0.2.1-rc.2**（端点栅栏用到 `connection.requestRejection`，profile 判定用到 `ctx.profileContext`）；已在 **0.2.1-rc.2 / Web 版**实测。
 >
 > 下限写 `0.2.1-rc.2` 而不是 `0.2.1` 是有意的：按 semver 规范，预发布版本 **不满足** `>=0.2.1` 这种不含预发布标识的范围，
 > 而下限若写 `>=0.2.1`，正在跑 `0.2.1-rc.2` 的机器会被宿主的 `engines.dsh` 校验判为 `incompatible-version`、直接装不上。
@@ -94,6 +94,17 @@ dsh-sync 把这件事变成两个按钮：**备份**（加密上传）和**恢�
 **v0.3.1 起**：恢复成功后提示会明确报告「已恢复 N 个文件（逐文件校验通过）+ 快照名 + 需重启」，被跳过/校验失败的文件会逐个列出，不再静默。
 
 ## 更新说明
+
+### v0.5.5 — Magpie 模型目录不进备份，插件配置照收
+
+Magpie 网关会把当前可用模型整份写进 `~/.dsh/settings.yaml` 和 `profiles/*/cordis.patch.yml`。那是网关实时目录，不是用户插件配置：旧版会整包带走，恢复后变成过期列表，还和 Magpie 下次注入打架。
+
+现在打包时只剥 `magpie` / `magpie-anthropic` 的 `models:` 列表：
+
+- **仍备份**：`baseURL`、`apiKeyEnv`、默认模型（`agent-default-model`）、其它插件的 patch、凭据、`storages/plugin-store`
+- **不备份**：Magpie 灌进来的模型目录；`~/.dsh/__home__/`（与 `__home__/` 挂载点重复）；`dsh-purge-community` 的 `downloads/`、`backups/`、`restored/`、`objects/`、`pkgs/`（可重建，实测能把备份撑到 OOM）
+
+Magpie 网关本体（`%LOCALAPPDATA%\magpie`、EBWebView）本来就不在 `~/.dsh` 里，行为不变。
 
 ### v0.5.0 — 多 profile 备份优先迁移「源机器在用的那份」（重要）
 
@@ -226,7 +237,10 @@ git push origin main --tags
 | ❌ 聊天文件 | `attachments/`（聊天里上传的文件对象） | 10.1 MB |
 | ❌ 聊天派生 | `storages/session_projcache/`（会话标题与首条输入原文）、`storages/workspace.json`（含 `archivedSessionIds`） | 1.9 MB |
 | ❌ 可重建 | `dsh-runtimes/`（DSH 运行时，架构相关）、`node_modules/`（插件依赖） | 257.2 MB + 991.7 MB |
+| ❌ 插件本地产物 | `dsh-purge-community/{downloads,backups,restored,objects,pkgs}` | 实测数十～八百 MB |
+| ❌ 重复挂载 | `~/.dsh/__home__/`（home 配置已由 `__home__/` 挂载点采集） | 约 9 MB |
 | ❌ 日志缓存 | `logs/`、`npm-cache/`、`tmp*/`、`cache*/`、单个 >50MB 的文件 | — |
+| ✂️ 打包时剥离 | Magpie 注入的 `models:` 目录（`settings.yaml` / `cordis.patch.yml`）；连接骨架与默认模型仍收 | — |
 | ✅ **同步** | 其余一切：凭据、插件配置、profile、agent-presets、task-board、skins、local-packages、用量、会话归档… | **约 12.7 MB** |
 | ✅ **例外** | `cache/dsh-claude-style/`（模型分时费率表）—— `cache*/` 规则会误伤配置，故按前缀白名单放行 | 19 KB |
 

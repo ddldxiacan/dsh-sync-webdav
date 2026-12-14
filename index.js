@@ -16,6 +16,10 @@
  * 排除项一律不动：dsh-runtimes/、node_modules/、sessions/、logs/、npm-cache、
  * tmp*、cache*、单文件 >50MB，以及 AppData 里的缓存目录。这些不在备份里，
  * 删掉会让 DSH 无法启动，或丢掉聊天记录和可重装的插件代码。
+ * 0.5.5 起另外排除：~/.dsh/__home__/（与 __home__/ 挂载点重复）、插件可重建产物
+ * （dsh-purge-community 的 downloads/backups/restored/objects/pkgs）。
+ * Magpie 网关注入的大模型目录（settings.yaml / cordis.patch.yml 里 magpie.models）
+ * 不进备份：连接骨架、默认模型和其它插件配置仍收。网关重连会自己重写模型列表。
  * 旧备份若完全没有 __appdata__ 条目、也没有 meta.appDataIncluded，说明它没采集
  * 应用级设置，恢复时不删除本机 AppData 配置。
  *
@@ -310,10 +314,85 @@ const CHAT_DERIVED_PATHS = new Set([
   'storages/workspace.json',
 ])
 
+// Magpie 网关会把当前模型目录写进 DSH 配置。那是网关实时数据，不是用户插件配置：
+// 备份再恢复只会带回过期列表，并和 Magpie 下次注入打架。只剥 models 列表，
+// 保留 baseURL / apiKeyEnv / 默认模型选择 / 其它插件的 patch。
+const MAGPIE_PROVIDER_KEYS = new Set(['magpie', 'magpie-anthropic'])
+// 插件自己的可重建产物（安装包、历史快照、解包树）。任意深度的 node_modules
+// 已经排除，但 restored/ 里还有非 node_modules 的回收站，downloads/ 是安装包。
+const PLUGIN_REBUILDABLE_PREFIXES = [
+  'dsh-purge-community/downloads',
+  'dsh-purge-community/backups',
+  'dsh-purge-community/restored',
+  'dsh-purge-community/objects',
+  'dsh-purge-community/pkgs',
+]
+
+function matchesRelPrefix(rel, prefix) {
+  return rel === prefix || rel.startsWith(prefix + '/')
+}
+
+/** settings.yaml 与 profile 的 cordis patch：Magpie 会把模型目录写进这些文件。 */
+export function isMagpieConfigRel(rel) {
+  const r = String(rel || '').replace(/\\/g, '/')
+  if (r === 'settings.yaml' || r === 'settings.yaml.imported') return true
+  return /^profiles\/[^/]+\/cordis\.(patch\.)?yml$/.test(r)
+}
+
+/**
+ * 从 YAML 文本里删掉 magpie / magpie-anthropic 的 models 列表。
+ * 不引入 yaml 库：按缩进跟踪 mapping key，只在父键是 Magpie provider 时动手。
+ * 其它 provider、agent-default-model、free-search 等原样保留。
+ */
+export function stripMagpieModelCatalog(text) {
+  if (typeof text !== 'string' || text.indexOf('models:') === -1) return text
+  const nl = text.indexOf('\r\n') !== -1 ? '\r\n' : '\n'
+  const lines = text.split(/\r?\n/)
+  const out = []
+  const stack = []
+  let skipUntil = null
+  const indentOf = (line) => {
+    const m = line.match(/^[ \t]*/)
+    return m ? m[0].length : 0
+  }
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    if (skipUntil !== null) {
+      if (line.trim() === '') continue
+      if (indentOf(line) > skipUntil) continue
+      skipUntil = null
+    }
+    const trimmed = line.trim()
+    if (trimmed && !trimmed.startsWith('#')) {
+      const ind = indentOf(line)
+      while (stack.length && stack[stack.length - 1].indent >= ind) stack.pop()
+      const km = trimmed.match(/^([A-Za-z0-9_./-]+)\s*:(?:\s*(.*))?$/)
+      if (km) {
+        const key = km[1]
+        const rest = km[2] === undefined ? '' : String(km[2]).trim()
+        stack.push({ indent: ind, key })
+        const parent = stack.length >= 2 ? stack[stack.length - 2].key : ''
+        if (key === 'models' && MAGPIE_PROVIDER_KEYS.has(parent)) {
+          if (!rest) skipUntil = ind
+          continue
+        }
+      }
+    }
+    out.push(line)
+  }
+  let result = out.join(nl)
+  const hadNl = /\r?\n$/.test(text)
+  if (hadNl && !/\r?\n$/.test(result)) result += nl
+  if (!hadNl) result = result.replace(/\r?\n$/, '')
+  return result
+}
+
 /** 是否应排除某个相对路径（posix 分隔）。规则见上方注释的四类。 */
 export function isExcluded(relPosix, fileSizeBytes) {
-  const rel = String(relPosix || '')
+  const rel = String(relPosix || '').replace(/\\/g, '/')
   if (CHAT_DERIVED_PATHS.has(rel)) return true
+  if (rel === '__home__' || rel.startsWith('__home__/')) return true
+  if (PLUGIN_REBUILDABLE_PREFIXES.some((p) => matchesRelPrefix(rel, p))) return true
   const segs = rel.split('/')
   // 白名单：被 cache*/tmp* 规则误伤的配置性质路径照收（模型费率表等）
   const keepByPrefix = CACHE_KEEP_PREFIXES.some((p) => rel.startsWith(p) || p.startsWith(rel + '/'))
@@ -321,13 +400,16 @@ export function isExcluded(relPosix, fileSizeBytes) {
     if (CHAT_DIR_NAMES.has(seg) || REBUILDABLE_DIR_NAMES.has(seg) || EPHEMERAL_DIR_NAMES.has(seg)) return true
     if (keepByPrefix) continue
     if (seg.startsWith('tmp') || seg.startsWith('cache')) return true
-  if (fileSizeBytes !== undefined && fileSizeBytes > MAX_FILE_BYTES) return true
   }
+  if (fileSizeBytes !== undefined && fileSizeBytes > MAX_FILE_BYTES) return true
   return false
 }
 
 /** 某一类排除原因（无则 undefined）。供 describeScope 与界面文案共用。 */
 export function exclusionReason(rel) {
+  const r = String(rel || '').replace(/\\/g, '/')
+  if (r === '__home__' || r.startsWith('__home__/')) return '与 __home__/ 挂载点重复'
+  if (PLUGIN_REBUILDABLE_PREFIXES.some((p) => matchesRelPrefix(r, p))) return '可重建：插件本地产物'
   if (CHAT_DERIVED_PATHS.has(rel)) return '聊天派生数据'
   // 白名单内的路径不算排除项，否则范围卡片会把它同时报成「已同步」和「已排除」。
   if (CACHE_KEEP_PREFIXES.some((p) => rel.startsWith(p) || p.startsWith(rel + '/'))) return undefined
@@ -502,12 +584,21 @@ export function collectFiles(root) {
 
 /** 打包进备份前去掉本机口令。WebDAV 账号密码仍按原设计一并迁移，口令不进备份内容。 */
 export function redactBackupBytes(rel, buf) {
-  if (rel !== CONFIG_FILE_NAME) return buf
-  let obj
-  try { obj = JSON.parse(buf.toString('utf8')) } catch (e) { return buf }
-  if (!obj || typeof obj !== 'object' || Array.isArray(obj) || !Object.prototype.hasOwnProperty.call(obj, 'passphrase')) return buf
-  delete obj.passphrase
-  return Buffer.from(JSON.stringify(obj, null, 2) + '\n', 'utf8')
+  let next = buf
+  if (rel === CONFIG_FILE_NAME) {
+    let obj
+    try { obj = JSON.parse(buf.toString('utf8')) } catch (e) { obj = null }
+    if (obj && typeof obj === 'object' && !Array.isArray(obj) && Object.prototype.hasOwnProperty.call(obj, 'passphrase')) {
+      delete obj.passphrase
+      next = Buffer.from(JSON.stringify(obj, null, 2) + '\n', 'utf8')
+    }
+  }
+  if (isMagpieConfigRel(rel)) {
+    const text = next.toString('utf8')
+    const stripped = stripMagpieModelCatalog(text)
+    if (stripped !== text) next = Buffer.from(stripped, 'utf8')
+  }
+  return next
 }
 
 /** 打包（未加密）：返回明文 payload Buffer。meta 仅在新版本携带，旧备份不含该字段

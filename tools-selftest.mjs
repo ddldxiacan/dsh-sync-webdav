@@ -18,6 +18,7 @@ import {
   backupSearchDirs, normalizeRemoteDir, resolvePassphrase, configForDisk, describeDecryptError, applyDefaultRemoteDir,
   redactBackupBytes,
   summarizePackedScope, pruneRemoteBackups, parseGitLsRemote,
+  stripMagpieModelCatalog, isMagpieConfigRel,
   repoSpecFromUrl, depKind, collectInstallMeta, extractPayloadMeta,
   writeLastRestore, readLastRestore, planProfileInstall, findPnpmPath,
   portabilizeRestoredTree, deleteRemoteBackups, isSafeBackupName, resolveDepTarget,
@@ -70,6 +71,23 @@ check('keep: 智能体预设', !isExcluded('agent-presets/roleplay-chengwei/pres
 check('keep: 插件本地包', !isExcluded('local-packages/foo.tgz'))
 check('keep: 用量与会话归档', !isExcluded('dsh-usage/x.json') && !isExcluded('dsh-session-archive/state.json'))
 check('keep: 会话未触及的新目录默认进备份', !isExcluded('brand-new-feature/data.json'))
+
+// 0.5.5：Magpie 模型目录不进备份；插件可重建产物与重复的 ~/.dsh/__home__ 排除
+check('exclude: ~/.dsh/__home__ 整棵（与挂载点重复）',
+  isExcluded('__home__/.dsh-freetap/a.json') && isExcluded('__home__'))
+check('exclude: dsh-purge-community 可重建产物',
+  isExcluded('dsh-purge-community/downloads/x.tgz') &&
+  isExcluded('dsh-purge-community/backups/2026-11-06') &&
+  isExcluded('dsh-purge-community/restored/snap/recovery/x') &&
+  isExcluded('dsh-purge-community/objects/ab') &&
+  isExcluded('dsh-purge-community/pkgs/foo'))
+check('keep: dsh-purge 状态与 purge 插件配置',
+  !isExcluded('dsh-purge/applied.json') && !isExcluded('dsh-purge-community/audit.jsonl'))
+check('keep: 其它插件配置不受 purge 排除影响',
+  !isExcluded('profiles/desktop/cordis.patch.yml') && !isExcluded('storages/plugin-store/plugins-status.json'))
+check('exclude reason: __home__ 与 purge 产物',
+  exclusionReasonForTest('__home__/.claude/settings.json') === '与 __home__/ 挂载点重复' &&
+  exclusionReasonForTest('dsh-purge-community/downloads/a') === '可重建：插件本地产物')
 
 // ---------- 1b. AppData 排除规则 ----------
 check('appdata exclude: Local Storage', isExcludedAppData('dsh-desktop/Local Storage/leveldb/000003.log'))
@@ -2603,6 +2621,145 @@ check('home: 普通 cache* 仍被排除且仍报原因',
       collectHomeFiles().every((p) => !p.startsWith('__home__/.cc-switch')))
   } finally {
     try { rmSync(isoRoot2, { recursive: true, force: true }) } catch (e) { /* ignore */ }
+  }
+}
+ 
+// ---------- 19. Magpie 模型目录剥离（v0.5.5） ----------
+check('magpie rel: settings.yaml / imported / profile patch 识别',
+  isMagpieConfigRel('settings.yaml') &&
+  isMagpieConfigRel('settings.yaml.imported') &&
+  isMagpieConfigRel('profiles/desktop/cordis.patch.yml') &&
+  isMagpieConfigRel('profiles/web/cordis.yml') &&
+  !isMagpieConfigRel('.credentials.yaml') &&
+  !isMagpieConfigRel('profiles/desktop/package.json'))
+
+{
+  const yaml = [
+    'llm-pi-ai:',
+    '  providers:',
+    '    magpie:',
+    '      displayName: Magpie',
+    '      apiKeyEnv: MAGPIE_GATEWAY_KEY',
+    '      api: openai-completions',
+    '      # magpie: points at magpie local gateway',
+    '      baseURL: http://127.0.0.1:3425/v1',
+    '      models:',
+    '        - id: auto/deepseek-v4-pro',
+    '          name: DeepSeek V4 Pro',
+    '          reasoningEfforts:',
+    '            high: high',
+    '      streamIdleTimeoutMs: 600000',
+    '      defaultMaxTokens: 32768',
+    '    magpie-anthropic:',
+    '      displayName: Magpie · Anthropic',
+    '      apiKeyEnv: MAGPIE_GATEWAY_KEY',
+    '      baseURL: http://127.0.0.1:3425',
+    '      models:',
+    '        - id: ultrarouter/deepseek-v4.1-flash',
+    '          name: Flash',
+    '      defaultMaxTokens: 32768',
+    '    openai:',
+    '      displayName: OpenAI',
+    '      models:',
+    '        - id: gpt-4',
+    '          name: GPT-4',
+    ''
+  ].join('\n')
+  const stripped = stripMagpieModelCatalog(yaml)
+  check('magpie: 剥掉 magpie.models 列表', !/auto\/deepseek-v4-pro/.test(stripped) && !/reasoningEfforts:/.test(stripped))
+  check('magpie: 剥掉 magpie-anthropic.models 列表', !/ultrarouter\/deepseek/.test(stripped))
+  check('magpie: 保留连接骨架', /baseURL: http:\/\/127.0.0.1:3425\/v1/.test(stripped) && /apiKeyEnv: MAGPIE_GATEWAY_KEY/.test(stripped))
+  check('magpie: 保留 Magpie 注释', /# magpie: points at magpie local gateway/.test(stripped))
+  check('magpie: 保留 magpie 的其它字段', /streamIdleTimeoutMs: 600000/.test(stripped) && /defaultMaxTokens: 32768/.test(stripped))
+  check('magpie: 不碰其它 provider 的 models', /id: gpt-4/.test(stripped) && /displayName: OpenAI/.test(stripped))
+  check('magpie: 无 models 的文本原样返回', stripMagpieModelCatalog('foo: bar\n') === 'foo: bar\n')
+}
+
+{
+  const patch = [
+    '- id: agent-default-model # magpie',
+    '  config:',
+    '    provider: magpie',
+    '    model: cursor/grok-4.6',
+    '    reasoningEffort: high',
+    '- id: web-search-free',
+    '  name: dsh-free-search',
+    '  config:',
+    '    provider: auto',
+    '- id: llm-pi-ai # magpie',
+    '  name: "@deepseek-ai/dsh-llm-pi-ai"',
+    '  config:',
+    '    providers:',
+    '      magpie:',
+    '        displayName: Magpie',
+    '        apiKeyEnv: MAGPIE_GATEWAY_KEY',
+    '        baseURL: http://127.0.0.1:3425/v1',
+    '        models:',
+    '          - id: cursor/grok-4.6',
+    '            name: Grok 4.6',
+    '        streamIdleTimeoutMs: 600000',
+    '      magpie-anthropic:',
+    '        models: []',
+    '- insert:',
+    '    - id: kun-pet',
+    '      name: "@local/kun-pet"',
+    ''
+  ].join('\n')
+  const stripped = stripMagpieModelCatalog(patch)
+  check('magpie patch: 保留默认模型选择', /id: agent-default-model/.test(stripped) && /model: cursor\/grok-4.6/.test(stripped))
+  check('magpie patch: 保留其它插件配置', /web-search-free/.test(stripped) && /id: kun-pet/.test(stripped))
+  check('magpie patch: 剥掉 llm-pi-ai 里的 magpie 模型列表', !/name: Grok 4.6/.test(stripped))
+  check('magpie patch: 保留 magpie 连接字段', /apiKeyEnv: MAGPIE_GATEWAY_KEY/.test(stripped) && /streamIdleTimeoutMs: 600000/.test(stripped))
+}
+
+{
+  const root = join(tmpdir(), 'dsh-sync-magpie-redact-' + Date.now())
+  try {
+    mkdirSync(join(root, 'profiles', 'desktop'), { recursive: true })
+    mkdirSync(join(root, 'dsh-purge-community', 'downloads'), { recursive: true })
+    mkdirSync(join(root, '__home__', '.dsh-freetap'), { recursive: true })
+    mkdirSync(join(root, 'dsh-purge'), { recursive: true })
+    writeFileSync(join(root, 'settings.yaml'), [
+      'llm-pi-ai:',
+      '  providers:',
+      '    magpie:',
+      '      baseURL: http://127.0.0.1:3425/v1',
+      '      models:',
+      '        - id: auto/foo',
+      '          name: Foo',
+      ''
+    ].join('\n'))
+    writeFileSync(join(root, '.credentials.yaml'), 'refs:\n  MAGPIE_GATEWAY_KEY: magpie\n')
+    writeFileSync(join(root, 'dsh-purge', 'applied.json'), '{"ok":1}')
+    writeFileSync(join(root, 'dsh-purge-community', 'downloads', 'x.tgz'), 'PKG')
+    writeFileSync(join(root, 'dsh-purge-community', 'audit.jsonl'), 'log')
+    writeFileSync(join(root, '__home__', '.dsh-freetap', 'a.json'), '{}')
+    writeFileSync(join(root, 'profiles', 'desktop', 'cordis.patch.yml'), [
+      '- id: llm-pi-ai # magpie',
+      '  config:',
+      '    providers:',
+      '      magpie:',
+      '        baseURL: http://127.0.0.1:3425/v1',
+      '        models:',
+      '          - id: auto/foo',
+      ''
+    ].join('\n'))
+    const files = collectFiles(root)
+    check('magpie collect: 不收 purge downloads 与 __home__ 拷贝',
+      !files.some((f) => f.startsWith('dsh-purge-community/downloads')) &&
+      !files.some((f) => f.startsWith('__home__/')) &&
+      files.includes('dsh-purge/applied.json') &&
+      files.includes('dsh-purge-community/audit.jsonl'))
+    const payload = JSON.parse(buildPayload(root, files.filter((f) => f === 'settings.yaml' || f.endsWith('cordis.patch.yml') || f === '.credentials.yaml'), null).toString('utf8'))
+    const byPath = Object.fromEntries(payload.files.map((f) => [f.path, Buffer.from(f.data, 'base64').toString('utf8')]))
+    check('magpie redact: settings.yaml 不含模型列表但含 baseURL',
+      !/auto\/foo/.test(byPath['settings.yaml']) && /baseURL:/.test(byPath['settings.yaml']))
+    check('magpie redact: patch 不含模型列表', !/auto\/foo/.test(byPath['profiles/desktop/cordis.patch.yml']))
+    check('magpie redact: 凭据原样保留', /MAGPIE_GATEWAY_KEY: magpie/.test(byPath['.credentials.yaml']))
+    const redacted = redactBackupBytes('settings.yaml', readFileSync(join(root, 'settings.yaml'))).toString('utf8')
+    check('magpie redactBackupBytes: 直接剥 settings.yaml', !/name: Foo/.test(redacted) && /baseURL:/.test(redacted))
+  } finally {
+    try { rmSync(root, { recursive: true, force: true }) } catch (e) { /* ignore */ }
   }
 }
 console.log('\n==== ' + pass + ' passed, ' + fail + ' failed ====')
